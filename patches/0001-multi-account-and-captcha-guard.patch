@@ -1,0 +1,111 @@
+--- a/src/monkeycode/runtime.mjs
++++ b/src/monkeycode/runtime.mjs
+@@ -130,6 +130,15 @@
+ const BAIZHI_COOKIE_NAMES = ["sl-session", "baizhi_session"]
+ const BAIZHI_COOKIE_DOMAINS = ["baizhi.cloud"]
+ 
++/**
++ * 「再加一个账号」的等待上限：15 分钟。
++ *
++ * 为什么不用全局的 `BROWSER_LOGIN_TIMEOUT_MS`（4 分钟）：加号比首次登录慢得多
++ * —— 窗口里可能要先退出当前百智云账号、再扫另一个号，还要过一次「确认授权」。
++ * 4 分钟到点会把窗口关掉，用户看到的是「登录超时」，白扫一次（2026-12-03 真机）。
++ */
++const ADD_ACCOUNT_LOGIN_TIMEOUT_MS = 15 * 60_000
++
+ // ⚠ 这里刻意**没有**「自动勾协议 / 自动点确认授权」的脚本。
+ //
+ // 两种接法都被否掉：① 替用户点登录页那排图标 —— 第 4 个是观猹，点下去等于把另外
+@@ -708,6 +717,65 @@
+                   },
+                 }
+               }
++
++              // ②+ 「再加一个账号」：账号库里已经有 MonkeyCode 账号，但上面 ① 没有
++              //     可导入的百智云账号了。此时**绝不能**静默复用桌面会话 / 持久 profile
++              //     —— 那份登录态就是已开通的那个身份，SSO 换回同一个 uid，宿主按 uid
++              //     去重 → 「提示已添加」但列表不变（2026-12-03 真机：连点几次都是一个号）。
++              //     所以这里用**一次性全新 profile** 开窗（不传 profileDir），让用户登
++              //     **另一个**百智云账号。窗口是一次性的，不会动已开通账号的登录态。
++              //     同一个身份再次登录也会更新凭据（DUPLICATE_MESSAGE 说的「凭据已更新」），
++              //     所以修 401 的旧号也走这条：登原来那个百智云号即可。
++              //     首次登录（账号库为空）不会进这里，照旧静默复用，零窗口。
++              const alreadyProvisioned = (() => {
++                try { return readProvisionedAccounts(site.id).accounts.length > 0 } catch { return false }
++              })()
++              if (alreadyProvisioned) {
++                const verify = createBaizhiCookieVerifier()
++                let addMoreReady
++                let addMoreError = ""
++                try {
++                  // 不传 profileDir → openControlledBrowser 用 mkdtempSync 的一次性目录，
++                  // close() 时删除；不会碰到 monkeycode-baizhi/profile 里的旧登录态。
++                  const flow = await startBrowserLogin({
++                    url: BAIZHI_CONSOLE_URL,
++                    cookieNames: BAIZHI_COOKIE_NAMES,
++                    cookieDomains: BAIZHI_COOKIE_DOMAINS,
++                    timeoutMs: ADD_ACCOUNT_LOGIN_TIMEOUT_MS,
++                    accept: verify,
++                  })
++                  addMoreReady = { mode: "window", flow }
++                } catch (error) {
++                  addMoreError = describeError(error)
++                }
++                const bail = addMoreReady === undefined
++                return {
++                  url: BAIZHI_CONSOLE_URL,
++                  opened: !bail,
++                  method: "auto",
++                  instructions: bail
++                    ? `受控浏览器没能启动（${addMoreError || "未知原因"}）。请在 ${BAIZHI_CONSOLE_URL} 用另一个百智云账号登录，再回来点「重试」。`
++                    : "正在加新号：请在打开的窗口里用**另一个**百智云账号登录。如果窗口显示已登录，"
++                      + "先在百智云控制台退出当前账号，再登新号。登录完成后会自动开通新的 MonkeyCode 账号；"
++                      + "这个窗口是一次性的，不会改动你已开通账号的登录态。",
++                  async callback() {
++                    if (bail) {
++                      return { type: "failed", error: `用百智云账号开通失败：${addMoreError || "受控浏览器没有启动"}` }
++                    }
++                    let baizhiCookie
++                    try {
++                      baizhiCookie = (await addMoreReady.flow.wait()).cookie
++                    } catch (error) {
++                      return { type: "failed", error: `用百智云账号开通失败：${describeError(error)}` }
++                    }
++                    try {
++                      return await finishWithBaizhiCookie(baizhiCookie, site, inviteCode)
++                    } catch (error) {
++                      return { type: "failed", error: `用百智云账号开通失败：${describeError(error)}` }
++                    }
++                  },
++                }
++              }
+ 
+               // ② 本机桌面客户端里已有百智云会话 → 无窗（不开浏览器、不用再登一次）。
+               const desktop = readDesktopBaizhiSession()
+--- a/src/baizhi/phone-login.mjs
++++ b/src/baizhi/phone-login.mjs
+@@ -61,6 +61,24 @@
+     // 「手机号未注册」是最常见的误操作：用户拿没注册过的号来登录。要说清。
+     return { ok: false, error: message.includes("未注册") ? `这个手机号还没注册过百智云（${message}）` : `发送验证码失败：${message}` }
+   }
++
++  // ⚠ 上游 2026-12 起给发码接口加了风控图形验证：HTTP 200 + `code: 0`，但
++  //   `data.completed === false`、`data.captcha_required === true`，短信**根本没有发出**。
++  //   只判 `code === 0` 会误报「已发送」，用户永远等不到码（2026-12-03 真机踩过：
++  //   界面提示成功，手机毫无动静，最后只能改用窗口扫码）。
++  //   这里不试图替用户过验证码（点击式 + AES 加密交互数据，属上游风控），只如实报错。
++  const data = body?.data
++  if (data !== null && typeof data === "object" && data.completed === false) {
++    if (data.captcha_required === true) {
++      return {
++        ok: false,
++        captchaRequired: true,
++        error: "百智云要求先完成图形验证，这条短信没有发出。请改用浏览器窗口登录（微信扫码），或到百智云网页端手动获取验证码。",
++      }
++    }
++    return { ok: false, error: "百智云没有确认验证码已发出（data.completed=false），请改用浏览器窗口登录。" }
++  }
++
+   return { ok: true }
+ }
+ 
