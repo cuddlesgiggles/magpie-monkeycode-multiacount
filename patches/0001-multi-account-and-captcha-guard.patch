@@ -16,11 +16,10 @@
  // ⚠ 这里刻意**没有**「自动勾协议 / 自动点确认授权」的脚本。
  //
  // 两种接法都被否掉：① 替用户点登录页那排图标 —— 第 4 个是观猹，点下去等于把另外
-@@ -708,6 +717,65 @@
-                   },
+@@ -709,6 +718,65 @@
                  }
                }
-+
+ 
 +              // ②+ 「再加一个账号」：账号库里已经有 MonkeyCode 账号，但上面 ① 没有
 +              //     可导入的百智云账号了。此时**绝不能**静默复用桌面会话 / 持久 profile
 +              //     —— 那份登录态就是已开通的那个身份，SSO 换回同一个 uid，宿主按 uid
@@ -79,9 +78,52 @@
 +                  },
 +                }
 +              }
- 
++
                // ② 本机桌面客户端里已有百智云会话 → 无窗（不开浏览器、不用再登一次）。
                const desktop = readDesktopBaizhiSession()
+               if (desktop !== undefined) {
+@@ -863,6 +931,13 @@
+                   : request?.url ?? ""
+ 
+               const headers = new Headers(init?.headers ?? request?.headers ?? {})
++              // zcode 的请求自带 `user-agent: ZCode/x` 和 `x-zcode-*` 头。下面
++              // 我们会按上游要求把 user-agent 换成统一的 UA，所以先在这里记住
++              // 是不是 zcode 发的，供 output_config 兼容逻辑使用。
++              const fromZcode = headers.has("x-zcode-app-version")
++                || headers.has("x-zcode-agent")
++                || /zcode/i.test(headers.get("user-agent") ?? "")
++                || /zcode\.z\.ai/i.test(headers.get("http-referer") ?? "")
+               // 这几个必须由我们决定：SDK 会塞 x-api-key / authorization，
+               // content-length 在重写 body 后必然过期。
+               // `user-agent` 同样必须由我们决定：宿主给插件的是 `magpie/<version>`，
+@@ -905,6 +980,27 @@
+                 }
+               }
+ 
++              // zcode 对没配 reasoning 的模型默认塞 `output_config.effort="enabled"`。
++              // MonkeyCode 网关不认这个字段：带它时流里先回 message_start、再回
++              // 502「模型不存在或无权访问」（2026-12-03 实测，等 80+ 秒才出错；
++              // thinking 字段本身没问题）。只对 zcode 请求剥掉，其他 agent
++              // （Claude Code 等）的 output_config 原样透传，行为不变。
++              if (text !== undefined) {
++                try {
++                  const parsed = JSON.parse(text)
++                  const systemText = typeof parsed.system === "string"
++                    ? parsed.system
++                    : JSON.stringify(parsed.system ?? "")
++                  const looksZcode = fromZcode
++                    || /You are ZCode, an interactive agent/i.test(systemText)
++                  if (looksZcode && parsed && typeof parsed === "object" && "output_config" in parsed) {
++                    delete parsed.output_config
++                    text = JSON.stringify(parsed)
++                    body = text
++                  }
++                } catch {}
++              }
++
+               // 网关要求被签名的 prompt 非空：没有 system 的请求它会一律回
+               // `403 invalid ohmyagent request`（2026-11-04 实测：不带 system 的
+               // 探测 403、带 system 的同样请求 200）。用户直接对话时 magpie 经常
 --- a/src/baizhi/phone-login.mjs
 +++ b/src/baizhi/phone-login.mjs
 @@ -61,6 +61,24 @@

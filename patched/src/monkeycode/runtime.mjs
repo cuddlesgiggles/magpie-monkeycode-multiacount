@@ -931,6 +931,13 @@ export function makePlugin(site) {
                   : request?.url ?? ""
 
               const headers = new Headers(init?.headers ?? request?.headers ?? {})
+              // zcode 的请求自带 `user-agent: ZCode/x` 和 `x-zcode-*` 头。下面
+              // 我们会按上游要求把 user-agent 换成统一的 UA，所以先在这里记住
+              // 是不是 zcode 发的，供 output_config 兼容逻辑使用。
+              const fromZcode = headers.has("x-zcode-app-version")
+                || headers.has("x-zcode-agent")
+                || /zcode/i.test(headers.get("user-agent") ?? "")
+                || /zcode\.z\.ai/i.test(headers.get("http-referer") ?? "")
               // 这几个必须由我们决定：SDK 会塞 x-api-key / authorization，
               // content-length 在重写 body 后必然过期。
               // `user-agent` 同样必须由我们决定：宿主给插件的是 `magpie/<version>`，
@@ -971,6 +978,27 @@ export function makePlugin(site) {
                     }
                   } catch {}
                 }
+              }
+
+              // zcode 对没配 reasoning 的模型默认塞 `output_config.effort="enabled"`。
+              // MonkeyCode 网关不认这个字段：带它时流里先回 message_start、再回
+              // 502「模型不存在或无权访问」（2026-12-03 实测，等 80+ 秒才出错；
+              // thinking 字段本身没问题）。只对 zcode 请求剥掉，其他 agent
+              // （Claude Code 等）的 output_config 原样透传，行为不变。
+              if (text !== undefined) {
+                try {
+                  const parsed = JSON.parse(text)
+                  const systemText = typeof parsed.system === "string"
+                    ? parsed.system
+                    : JSON.stringify(parsed.system ?? "")
+                  const looksZcode = fromZcode
+                    || /You are ZCode, an interactive agent/i.test(systemText)
+                  if (looksZcode && parsed && typeof parsed === "object" && "output_config" in parsed) {
+                    delete parsed.output_config
+                    text = JSON.stringify(parsed)
+                    body = text
+                  }
+                } catch {}
               }
 
               // 网关要求被签名的 prompt 非空：没有 system 的请求它会一律回
